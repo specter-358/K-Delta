@@ -268,6 +268,26 @@ app.get('/api/market/indices', async (req, res, next) => {
 });
 
 /**
+ * GET /api/market/premarket
+ */
+app.get('/api/market/premarket', async (req, res, next) => {
+  try {
+    const status = getIndianMarketStatus();
+    const cues = typeof provider.getPreMarketCues === 'function'
+      ? await provider.getPreMarketCues()
+      : [];
+    res.json({
+      sessionState: status.sessionState,
+      statusText: status.statusText,
+      currentTimeIST: status.currentTimeIST,
+      cues: cues || [],
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
  * GET /api/candles?symbol=^NSEI&interval=1d&outputsize=120
  */
 app.get('/api/candles', async (req, res, next) => {

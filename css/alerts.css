@@ -503,6 +503,40 @@
   color: var(--accent-cyan, #06b6d4);
 }
 
+.btn-chime-test.is-playing {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: #10b981;
+  color: #10b981;
+  box-shadow: 0 0 10px rgba(16, 185, 129, 0.25);
+}
+
+.audio-engine-badge {
+  font-size: 0.62rem;
+  font-weight: 800;
+  font-family: var(--font-mono, monospace);
+  padding: 2px 6px;
+  border-radius: 3px;
+  letter-spacing: 0.4px;
+}
+
+.audio-engine-badge.badge--ready {
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+}
+
+.audio-engine-badge.badge--muted {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.audio-engine-badge.badge--pending {
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
 /* Push Notification Card */
 .alerts-push-card {
   background: rgba(255, 255, 255, 0.02);

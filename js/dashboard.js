@@ -46,6 +46,8 @@ const PositionStore = {
 let currentSymbol = getSavedSymbol() || '^NSEI';
 let currentInterval = getSavedTimeframe() || '1day';
 let currentCandles = [];
+let currentDailyCandles = [];
+let currentPreMarketContext = null;
 let currentPrediction = null;
 let currentPatterns = [];
 let currentQuote = null;
@@ -87,9 +89,9 @@ document.addEventListener('DOMContentLoaded', () => {
   // Restore saved inspector tab
   switchInspectorTab(getSavedInspectorTab());
 
-  // Restore saved sidebar states
+  // Ensure Technical Inspector is properly visible by default
   const { rightCollapsed } = getSavedSidebarStates();
-  if (rightCollapsed) toggleSidebarRight(true);
+  toggleSidebarRight(rightCollapsed);
 
   // Load initial symbol
   loadSymbol(currentSymbol);
@@ -374,9 +376,12 @@ async function loadSymbol(symbol, isRefresh = false) {
   showLoading(true);
 
   try {
-    const [quote, candles] = await Promise.all([
+    const needDaily = currentInterval !== '1day' && currentInterval !== '1week';
+    const [quote, candles, dailyCandles, preMarketContext] = await Promise.all([
       API.fetchQuote(currentSymbol),
       API.fetchCandles(currentSymbol, currentInterval, 250),
+      needDaily ? API.fetchCandles(currentSymbol, '1day', 90).catch(() => []) : Promise.resolve(null),
+      typeof API.fetchPreMarketCues === 'function' ? API.fetchPreMarketCues().catch(() => null) : Promise.resolve(null),
     ]);
 
     if (!quote || quote.error) {
@@ -386,6 +391,10 @@ async function loadSymbol(symbol, isRefresh = false) {
     }
 
     currentCandles = candles || [];
+    currentDailyCandles = currentInterval === '1day' ? currentCandles : (dailyCandles || []);
+    if (preMarketContext) {
+      currentPreMarketContext = preMarketContext;
+    }
     currentQuote = quote;
     if (typeof window !== 'undefined') {
       window.currentQuote = quote;
@@ -431,10 +440,13 @@ function runAnalysisAndRender(updateMarkers = true) {
   const isIntradayTf = currentInterval !== '1day' && currentInterval !== '1week';
   const savedUserPosition = PositionStore.get(currentSymbol);
 
-  // 1. Run Quantitative Prediction & Confluence Engine with Trade Lifecycle
+  // 1. Run Quantitative Prediction & Confluence Engine with 9:00 AM Pre-Market Survey & Trade Lifecycle
   currentPrediction = PredictionEngine.analyze(currentCandles, currentSymbol, {
     userPosition: savedUserPosition,
     isIntraday: isIntradayTf,
+    quote: currentQuote,
+    dailyCandles: currentDailyCandles,
+    marketContext: currentPreMarketContext,
   });
 
   // Synchronize with single source of truth: AlertEngine & Real-Time Directional Momentum
@@ -543,6 +555,7 @@ function runAnalysisAndRender(updateMarkers = true) {
   renderSignalHeader(currentPrediction);
   renderPositionStatus(currentPrediction);
   renderTradeSetup(currentPrediction.tradeSetup);
+  renderPreMarketSurvey(currentPrediction.preMarketSurvey);
   renderPatternInspector(currentPatterns);
   renderBacktestTab(currentPrediction.backtest);
   renderForecastTab(currentPrediction.forecast);
@@ -827,21 +840,25 @@ function renderBannerAction(pred) {
   if (badge) badge.textContent = directive;
   if (text) text.textContent = pred.tradeSetup.timingAdvice || pred.tradeSetup.actionHeadline;
 
-  if (levels && pred.tradeSetup.hasSetup) {
-    levels.innerHTML = `
-      <div class="action-alert-banner__level-item">
-        <span>Entry:</span> <strong>₹${pred.tradeSetup.entryPrice.toFixed(2)}</strong>
-      </div>
-      <div class="action-alert-banner__level-item">
-        <span>TP1:</span> <strong class="price-up">₹${pred.tradeSetup.target1.toFixed(2)}</strong>
-      </div>
-      <div class="action-alert-banner__level-item">
-        <span>Stop:</span> <strong class="price-down">₹${pred.tradeSetup.stopLoss.toFixed(2)}</strong>
-      </div>
-      <div class="action-alert-banner__level-item">
-        <span>R:R:</span> <strong>${pred.tradeSetup.riskReward}</strong>
-      </div>
-    `;
+  if (levels) {
+    if (pred.tradeSetup.hasSetup && typeof pred.tradeSetup.entryPrice === 'number') {
+      levels.innerHTML = `
+        <div class="action-alert-banner__level-item">
+          <span>Entry:</span> <strong>₹${Number(pred.tradeSetup.entryPrice).toFixed(2)}</strong>
+        </div>
+        <div class="action-alert-banner__level-item">
+          <span>TP1:</span> <strong class="price-up">₹${Number(pred.tradeSetup.target1 || 0).toFixed(2)}</strong>
+        </div>
+        <div class="action-alert-banner__level-item">
+          <span>Stop:</span> <strong class="price-down">₹${Number(pred.tradeSetup.stopLoss || 0).toFixed(2)}</strong>
+        </div>
+        <div class="action-alert-banner__level-item">
+          <span>R:R:</span> <strong>${pred.tradeSetup.riskReward || '1:2.0'}</strong>
+        </div>
+      `;
+    } else {
+      levels.innerHTML = '';
+    }
   }
 }
 
@@ -1003,6 +1020,71 @@ function renderTradeSetup(setup) {
         <div>${item.text.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')}</div>
       </div>
     `).join('');
+  }
+}
+
+/**
+ * Render 9:00 AM Pre-Market Survey & Opening Structure Card
+ */
+function renderPreMarketSurvey(survey) {
+  const biasBadge = document.getElementById('premarket-bias-badge');
+  const gapPill = document.getElementById('premarket-gap-pill');
+  const htfPill = document.getElementById('premarket-htf-pill');
+  const pdhEl = document.getElementById('pm-pdh');
+  const pdlEl = document.getElementById('pm-pdl');
+  const pdcEl = document.getElementById('pm-pdc');
+  const vwapEl = document.getElementById('pm-vwap');
+  const niftyEl = document.getElementById('pm-nifty');
+  const vixEl = document.getElementById('pm-vix');
+  const globalEl = document.getElementById('pm-global');
+  const gameplanEl = document.getElementById('premarket-gameplan');
+
+  if (!survey) return;
+
+  if (biasBadge) {
+    const bias = survey.preMarketBias || 'NEUTRAL';
+    biasBadge.textContent = bias;
+    biasBadge.className = 'badge-tag ' + (bias === 'BULLISH' ? 'bias-bullish' : bias === 'BEARISH' ? 'bias-bearish' : '');
+  }
+
+  if (gapPill) {
+    gapPill.textContent = survey.gapLabel || 'Gap: —';
+  }
+
+  if (htfPill) {
+    const htfTrend = survey.higherTimeframe && survey.higherTimeframe.available
+      ? survey.higherTimeframe.trend.toUpperCase()
+      : '—';
+    htfPill.textContent = `1D: ${htfTrend}`;
+  }
+
+  const levels = survey.keyLevels || {};
+  if (pdhEl) pdhEl.textContent = levels.pdh != null ? `₹${levels.pdh.toFixed(2)}` : '—';
+  if (pdlEl) pdlEl.textContent = levels.pdl != null ? `₹${levels.pdl.toFixed(2)}` : '—';
+  if (pdcEl) pdcEl.textContent = levels.pdc != null ? `₹${levels.pdc.toFixed(2)}` : '—';
+  if (vwapEl) vwapEl.textContent = levels.vwap != null ? `₹${levels.vwap.toFixed(2)}` : '—';
+
+  const macro = survey.macroCues || {};
+  if (niftyEl) {
+    const np = macro.niftyPct;
+    niftyEl.innerHTML = np != null
+      ? `NIFTY: <strong class="${np >= 0 ? 'price-up' : 'price-down'}">${np >= 0 ? '+' : ''}${np}%</strong>`
+      : 'NIFTY: —';
+  }
+  if (vixEl) {
+    vixEl.innerHTML = macro.vix != null
+      ? `VIX: <strong>${macro.vix}</strong>`
+      : 'VIX: —';
+  }
+  if (globalEl) {
+    const gp = macro.globalAvgPct;
+    globalEl.innerHTML = gp != null
+      ? `Global: <strong class="${gp >= 0 ? 'price-up' : 'price-down'}">${gp >= 0 ? '+' : ''}${gp}%</strong>`
+      : 'Global: —';
+  }
+
+  if (gameplanEl) {
+    gameplanEl.innerHTML = (survey.gamePlan || 'Awaiting opening structure confirmation.').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
   }
 }
 
@@ -1891,26 +1973,32 @@ function toggleSidebarLeft() {}
 
 function toggleSidebarRight(forceState) {
   const dashboard = document.querySelector('.dashboard');
-  const btn = document.getElementById('btn-toggle-sidebar-right');
   const headerBtn = document.getElementById('btn-toggle-sidebar-right-header');
   if (!dashboard) return;
 
-  const isCollapsed = typeof forceState === 'boolean'
-    ? (forceState ? dashboard.classList.add('right-collapsed') || true : dashboard.classList.remove('right-collapsed') || false)
-    : dashboard.classList.toggle('right-collapsed');
-
-  if (btn) {
-    btn.title = isCollapsed ? 'Expand Technical Inspector' : 'Minimize Technical Inspector';
-    btn.innerHTML = isCollapsed
-      ? `<svg class="sidebar-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>`
-      : `<svg class="sidebar-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+  let isCollapsed;
+  if (typeof forceState === 'boolean') {
+    if (forceState) {
+      dashboard.classList.add('right-collapsed');
+      isCollapsed = true;
+    } else {
+      dashboard.classList.remove('right-collapsed');
+      isCollapsed = false;
+    }
+  } else {
+    isCollapsed = dashboard.classList.toggle('right-collapsed');
   }
 
   if (headerBtn) {
     headerBtn.title = isCollapsed ? 'Expand Technical Inspector' : 'Minimize Technical Inspector';
-    headerBtn.innerHTML = isCollapsed
-      ? `<svg class="sidebar-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>`
-      : `<svg class="sidebar-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+    headerBtn.classList.toggle('active', !isCollapsed);
+    headerBtn.innerHTML = `
+      <svg class="sidebar-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+        <line x1="15" y1="3" x2="15" y2="21"></line>
+      </svg>
+      <span class="toolbar-sidebar-label">${isCollapsed ? 'Show Inspector' : 'Inspector'}</span>
+    `;
   }
 
   saveSidebarStates(dashboard.classList.contains('left-collapsed'), dashboard.classList.contains('right-collapsed'));

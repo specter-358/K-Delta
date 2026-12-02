@@ -41,6 +41,7 @@ const Predictions = (() => {
     const isWeekend = weekday === 'Sat' || weekday === 'Sun';
 
     const isPreMarket = !isWeekend && (totalMinutes < 555); // Before 09:15 IST
+    const isPreOpenWindow = !isWeekend && (totalMinutes >= 540 && totalMinutes < 555); // 09:00 to 09:15 IST
     const isRegularTrading = !isWeekend && (totalMinutes >= 555 && totalMinutes < 915); // 09:15 to 15:15 IST
     const isSquareOffWindow = !isWeekend && (totalMinutes >= 915 && totalMinutes < 930); // 15:15 to 15:30 IST
     const isPostMarket = !isWeekend && (totalMinutes >= 930 && totalMinutes < 960); // 15:30 to 16:00 IST
@@ -49,6 +50,7 @@ const Predictions = (() => {
     return {
       isWeekend,
       isPreMarket,
+      isPreOpenWindow,
       isRegularTrading,
       isSquareOffWindow,
       isPostMarket,
@@ -60,23 +62,46 @@ const Predictions = (() => {
   }
 
   /**
-   * Helper: Convert candle time (unix seconds or date) to IST time
+   * Helper: Convert candle time (unix seconds or ISO date) to IST calendar date & clock minutes
    */
-  function getCandleISTTime(candleTime) {
+  function getCandleISTDateInfo(candleTime) {
     if (candleTime == null) return null;
     let d;
     if (typeof candleTime === 'number') {
-      d = new Date(candleTime * 1000);
+      const ms = candleTime > 1e12 ? candleTime : candleTime * 1000;
+      d = new Date(ms);
     } else {
       d = new Date(candleTime);
     }
     if (isNaN(d.getTime())) return null;
 
-    const istStr = d.toLocaleString('en-US', { timeZone: 'Asia/Kolkata', hour12: false });
-    const istDate = new Date(istStr);
-    const hour = istDate.getHours();
-    const minute = istDate.getMinutes();
-    return { hour, minute, totalMinutes: hour * 60 + minute };
+    const dateKey = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+    const parts = new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+      hour: 'numeric',
+      minute: 'numeric',
+    }).formatToParts(d);
+    const map = {};
+    parts.forEach(p => { map[p.type] = p.value; });
+    const hour = parseInt(map.hour, 10) % 24;
+    const minute = parseInt(map.minute, 10);
+
+    return {
+      dateKey,
+      hour,
+      minute,
+      totalMinutes: hour * 60 + minute,
+    };
+  }
+
+  /**
+   * Helper: Convert candle time (unix seconds or date) to IST time
+   */
+  function getCandleISTTime(candleTime) {
+    const info = getCandleISTDateInfo(candleTime);
+    if (!info) return null;
+    return { hour: info.hour, minute: info.minute, totalMinutes: info.totalMinutes };
   }
 
   /**
@@ -404,6 +429,29 @@ const Predictions = (() => {
     // ── 6. Check Market Session Context (IST) ──
     const sessionInfo = getIntradaySessionInfo(options.currentTime || new Date());
 
+    // ── 6b. 9:00 AM Pre-Market Survey & Opening Structure Engine ──
+    const vwapValues = (IndicatorsModule && IndicatorsModule.vwap) ? IndicatorsModule.vwap(candles) : [];
+    const currentVWAP = vwapValues.length ? vwapValues[vwapValues.length - 1] : null;
+    const preMarketSurvey = analyzePreMarketSurvey(candles, symbol, options, {
+      lastClose,
+      currentATR,
+      srLevels,
+      vwapValue: currentVWAP,
+      sessionInfo,
+      isIntraday: isIntradayTf,
+    });
+
+    if (preMarketSurvey && preMarketSurvey.hasSurveyContext) {
+      // Blend 9:00 AM Pre-Market / Opening Structure score (15% weight) while keeping -100..+100 scale
+      totalScore = Math.max(-100, Math.min(100, Math.round(totalScore * 0.85 + preMarketSurvey.preMarketScore * 0.15)));
+      if (preMarketSurvey.primaryReason) {
+        reasons.unshift(preMarketSurvey.primaryReason);
+      }
+      if (preMarketSurvey.warnings && preMarketSurvey.warnings.length > 0) {
+        preMarketSurvey.warnings.forEach(w => reasons.push(w));
+      }
+    }
+
     // ── 7. Resolve Effective Position State ──
     // Prioritize explicit user position if recorded, else strategy's active trade
     let effectivePositionState = 'NO_POSITION';
@@ -482,9 +530,9 @@ const Predictions = (() => {
 
       if (isIntradayTf && sessionInfo.isPreMarket) {
         signal = 'WAIT FOR OPEN';
-        action = 'PRE-MARKET (WAIT FOR 09:15 IST)';
+        action = `PRE-MARKET (${preMarketSurvey.preMarketBias} BIAS — WAIT FOR 09:15 IST)`;
         actionType = 'hold';
-        confidence = 50;
+        confidence = preMarketSurvey.readinessConfidence || 50;
       } else if (isIntradayTf && sessionInfo.isSquareOffWindow) {
         signal = 'WAIT';
         action = 'SESSION CLOSING — NO NEW ENTRIES';
@@ -502,6 +550,12 @@ const Predictions = (() => {
           buyConfidence = Math.min(96, buyConfidence + 8);
           reasons.push('✅ Price is near **support level** — favorable entry zone.');
         }
+        if (preMarketSurvey && preMarketSurvey.gapType === 'LARGE_GAP_UP') {
+          buyConfidence = Math.max(45, buyConfidence - 10);
+        }
+        if (preMarketSurvey && preMarketSurvey.macroCues && preMarketSurvey.macroCues.vixRegime === 'ELEVATED') {
+          buyConfidence = Math.max(45, buyConfidence - 6);
+        }
         // Taper confidence for RSI > 68 (momentum still valid but more extended)
         if (currentRSI > 68) {
           buyConfidence = Math.max(45, buyConfidence - Math.round((currentRSI - 68) * 1.5));
@@ -516,6 +570,9 @@ const Predictions = (() => {
         if (nearSupport) {
           sellConfidence = Math.max(40, sellConfidence - 15);
           reasons.push('⚠️ Price is near **support level** — short entry may bounce.');
+        }
+        if (preMarketSurvey && preMarketSurvey.gapType === 'LARGE_GAP_DOWN') {
+          sellConfidence = Math.max(45, sellConfidence - 10);
         }
         signal = 'SELL STOCK';
         action = totalScore < -60 ? 'STRONG SELL STOCK' : 'SELL / SHORT ON RALLY';
@@ -546,6 +603,7 @@ const Predictions = (() => {
         sessionInfo,
         isIntraday: isIntradayTf,
         srLevels,
+        preMarketSurvey,
       }
     );
 
@@ -556,7 +614,7 @@ const Predictions = (() => {
     const forecast = computeForecast(lastClose, currentATR, signal, confidence, trend, { sma20Value: currentSMA20, bbResult, lastIdx, srLevels });
 
     // ── 12. Compute Algorithmic Confluence Matrix ──
-    const confluence = computeConfluenceMatrix(totalScore, rsiResult, macdScore, maScore, patternScore, volumeScore, divScore, srScore);
+    const confluence = computeConfluenceMatrix(totalScore, rsiResult, macdScore, maScore, patternScore, volumeScore, divScore, srScore, preMarketSurvey);
 
     // ── 13. Build Indicator Summary ──
     const rsiStatusObj = IndicatorsModule ? IndicatorsModule.rsiStatus(currentRSI) : { status: 'Neutral', signal: 'neutral' };
@@ -620,6 +678,7 @@ const Predictions = (() => {
       activeTrade: currentOpenTrade,
       tradeEvents,
       tradeSetup,
+      preMarketSurvey,
       backtest,
       forecast,
       confluence,
@@ -932,31 +991,56 @@ const Predictions = (() => {
 
     } else {
       // ══════════════════════════════════════════════════════════
-      // CONSOLIDATION / NO CLEAR SIGNAL
+      // PRE-MARKET WATCH OR CONSOLIDATION / NO CLEAR SIGNAL
       // ══════════════════════════════════════════════════════════
-      const breakoutBuy = +(currentPrice + validATR * 1.2).toFixed(2);
-      const breakdownSell = +(currentPrice - validATR * 1.2).toFixed(2);
+      const survey = positionContext.preMarketSurvey || null;
+      const isPreMarketWait = signal === 'WAIT FOR OPEN' || (positionContext.sessionInfo && positionContext.sessionInfo.isPreMarket && isIntraday);
+      const pdh = survey && survey.keyLevels ? survey.keyLevels.pdh : null;
+      const pdl = survey && survey.keyLevels ? survey.keyLevels.pdl : null;
 
-      actionHeadline = `WAIT FOR CONFIRMATION — Consolidation at ₹${currentPrice.toFixed(2)}`;
-      timingAdvice = `No clear intraday edge right now. Wait for confirmed breakout above ₹${breakoutBuy.toFixed(2)} before initiating new buys.`;
+      const breakoutBuy = pdh && pdh > currentPrice ? +pdh.toFixed(2) : +(currentPrice + validATR * 1.2).toFixed(2);
+      const breakdownSell = pdl && pdl < currentPrice ? +pdl.toFixed(2) : +(currentPrice - validATR * 1.2).toFixed(2);
 
-      checklist = [
-        {
-          type: 'wait',
-          label: 'WHEN TO BUY (TRIGGER)',
-          text: `Buy only if a candle closes above **₹${breakoutBuy.toFixed(2)}** with confirmed volume surge.`,
-        },
-        {
-          type: 'wait',
-          label: 'SUPPORT WATCH',
-          text: `Key support is at **₹${breakdownSell.toFixed(2)}**. Breakdown below indicates further weakness.`,
-        },
-        {
-          type: 'hold',
-          label: 'CAPITAL DISCIPLINE',
-          text: `Preserve capital in cash. High win-rate trading requires patience for confirmed setups.`,
-        },
-      ];
+      if (isPreMarketWait && survey) {
+        actionHeadline = `PRE-MARKET SURVEY (${survey.preMarketBias} BIAS) — Wait for 09:15 IST Open`;
+        timingAdvice = survey.gamePlan || `Wait for 09:15 IST market open. Key triggers: Above ₹${breakoutBuy.toFixed(2)} (PDH/Breakout) or Below ₹${breakdownSell.toFixed(2)} (PDL/Breakdown).`;
+        checklist = (survey.checklist && survey.checklist.length > 0)
+          ? survey.checklist.map(item => ({
+              type: item.status === 'bullish' ? 'enter' : (item.status === 'bearish' || item.status === 'warning') ? 'exit' : 'wait',
+              label: item.label,
+              text: item.text,
+            }))
+          : [
+              {
+                type: 'wait',
+                label: 'PRE-OPEN PLAN (09:15 IST)',
+                text: timingAdvice,
+              },
+            ];
+      } else {
+        actionHeadline = `WAIT FOR CONFIRMATION — Consolidation at ₹${currentPrice.toFixed(2)}`;
+        timingAdvice = (survey && survey.hasSurveyContext && survey.gamePlan)
+          ? `${survey.gamePlan} Wait for confirmed breakout above ₹${breakoutBuy.toFixed(2)} before initiating new buys.`
+          : `No clear intraday edge right now. Wait for confirmed breakout above ₹${breakoutBuy.toFixed(2)} before initiating new buys.`;
+
+        checklist = [
+          {
+            type: 'wait',
+            label: 'WHEN TO BUY (TRIGGER)',
+            text: `Buy only if a candle closes above **₹${breakoutBuy.toFixed(2)}** with confirmed volume surge.`,
+          },
+          {
+            type: 'wait',
+            label: 'SUPPORT WATCH',
+            text: `Key support is at **₹${breakdownSell.toFixed(2)}**. Breakdown below indicates further weakness.`,
+          },
+          {
+            type: 'hold',
+            label: 'CAPITAL DISCIPLINE',
+            text: `Preserve capital in cash. High win-rate trading requires patience for confirmed setups.`,
+          },
+        ];
+      }
 
       return {
         hasSetup: false,
@@ -965,11 +1049,13 @@ const Predictions = (() => {
         currentPrice,
         pnl: null,
         pnlPct: null,
-        type: 'WAIT FOR CONFIRMATION',
+        type: isPreMarketWait ? 'WAIT FOR OPEN' : 'WAIT FOR CONFIRMATION',
         actionHeadline,
         timingAdvice,
         entryPrice: currentPrice,
-        entryZone: `Consolidation (₹${breakdownSell.toFixed(2)} – ₹${breakoutBuy.toFixed(2)})`,
+        entryZone: isPreMarketWait
+          ? `Key Zone (₹${breakdownSell.toFixed(2)} – ₹${breakoutBuy.toFixed(2)})`
+          : `Consolidation (₹${breakdownSell.toFixed(2)} – ₹${breakoutBuy.toFixed(2)})`,
         stopLoss: breakdownSell,
         stopLossPct: `${(((breakdownSell - currentPrice) / currentPrice) * 100).toFixed(1)}%`,
         target1: breakoutBuy,
@@ -977,7 +1063,7 @@ const Predictions = (() => {
         target2: +(breakoutBuy + validATR).toFixed(2),
         target2Pct: `+${((((breakoutBuy + validATR) - currentPrice) / currentPrice) * 100).toFixed(1)}%`,
         riskReward: 'N/A',
-        timeHorizon: 'Wait for Setup',
+        timeHorizon: isPreMarketWait ? 'Pre-Market (09:15 IST)' : 'Wait for Setup',
         exitReason: null,
         checklist,
       };
@@ -1053,8 +1139,9 @@ const Predictions = (() => {
    */
   function computeForecast(currentPrice, atr, signal, confidence, trend, context = {}) {
     const validATR = (atr && atr > 0) ? atr : (currentPrice * 0.015);
-    const isBull = signal.includes('BUY');
-    const isBear = signal.includes('SELL') || signal.includes('NO BUY');
+    const sigStr = String(signal || '').toUpperCase();
+    const isBull = sigStr.includes('BUY');
+    const isBear = sigStr.includes('SELL') || sigStr.includes('NO BUY');
 
     // Mean-reversion component: pull toward SMA20 / BB midline
     const bbMid = context.sma20Value || currentPrice;
@@ -1119,7 +1206,7 @@ const Predictions = (() => {
   /**
    * Compute Algorithmic Confluence Matrix (Multi-Factor Scoring)
    */
-  function computeConfluenceMatrix(totalScore, rsiResult, macdScore, maScore, patternScore, volumeScore, divScore, srScore) {
+  function computeConfluenceMatrix(totalScore, rsiResult, macdScore, maScore, patternScore, volumeScore, divScore, srScore, preMarketSurvey) {
     const absScore = Math.abs(totalScore);
     let grade = 'A+';
     let quality = 'High Confluence';
@@ -1129,18 +1216,435 @@ const Predictions = (() => {
     else if (absScore >= 25) { grade = 'B+'; quality = 'Moderate Confluence'; }
     else { grade = 'C'; quality = 'Low Edge / Neutral'; }
 
+    const factors = [
+      { name: 'Momentum & MACD', score: Math.round(Math.abs(macdScore.score || 0)), weight: '18%' },
+      { name: 'Candlestick Patterns', score: Math.round(Math.abs(patternScore.score || 0)), weight: '17%' },
+      { name: 'Volume & Accumulation', score: Math.round(Math.abs(volumeScore.score || 0)), weight: '15%' },
+      { name: 'Pre-Market & Structure', score: Math.round(Math.abs((preMarketSurvey && preMarketSurvey.preMarketScore) || 0)), weight: '15%' },
+      { name: 'RSI Divergence', score: Math.round(Math.abs((divScore && divScore.score) || 0)), weight: '13%' },
+      { name: 'Trend Alignment (MAs)', score: Math.round(Math.abs(maScore.score || 0)), weight: '13%' },
+      { name: 'RSI Oscillator', score: Math.round(Math.abs(rsiResult.score || 0)), weight: '12%' },
+      { name: 'Support / Resistance', score: Math.round(Math.abs((srScore && srScore.score) || 0)), weight: '12%' },
+    ];
+
     return {
       grade,
       quality,
-      factors: [
-        { name: 'Momentum & MACD', score: Math.round(Math.abs(macdScore.score || 0)), weight: '18%' },
-        { name: 'Candlestick Patterns', score: Math.round(Math.abs(patternScore.score || 0)), weight: '17%' },
-        { name: 'Volume & Accumulation', score: Math.round(Math.abs(volumeScore.score || 0)), weight: '15%' },
-        { name: 'RSI Divergence', score: Math.round(Math.abs((divScore && divScore.score) || 0)), weight: '13%' },
-        { name: 'Trend Alignment (MAs)', score: Math.round(Math.abs(maScore.score || 0)), weight: '13%' },
-        { name: 'RSI Oscillator', score: Math.round(Math.abs(rsiResult.score || 0)), weight: '12%' },
-        { name: 'Support / Resistance', score: Math.round(Math.abs((srScore && srScore.score) || 0)), weight: '12%' },
-      ],
+      factors,
+    };
+  }
+
+  /**
+   * Extract Key Opening Reference Levels: PDH, PDL, PDC, Today Open, ORB High/Low & VWAP
+   */
+  function extractOpeningReferenceLevels(candles, options = {}, vwapValue = null, sessionInfo = {}) {
+    const dailyCandles = Array.isArray(options.dailyCandles) ? options.dailyCandles : [];
+    const quote = options.quote || null;
+
+    let pdh = null;
+    let pdl = null;
+    let pdc = null;
+    let todayOpen = null;
+    let orbHigh = null;
+    let orbLow = null;
+
+    const nowDateKey = getCandleISTDateInfo(options.currentTime || new Date())?.dateKey;
+
+    if (dailyCandles.length >= 2) {
+      const lastD = dailyCandles[dailyCandles.length - 1];
+      const lastDInfo = getCandleISTDateInfo(lastD.time);
+      const isLastToday = lastDInfo && nowDateKey && lastDInfo.dateKey === nowDateKey;
+      const prevBar = isLastToday ? dailyCandles[dailyCandles.length - 2] : dailyCandles[dailyCandles.length - 1];
+      const todayBar = isLastToday ? lastD : null;
+
+      if (prevBar) {
+        pdh = +prevBar.high.toFixed(2);
+        pdl = +prevBar.low.toFixed(2);
+        pdc = +prevBar.close.toFixed(2);
+      }
+      if (todayBar && todayBar.open > 0) {
+        todayOpen = +todayBar.open.toFixed(2);
+      }
+    }
+
+    // Group intraday candles by IST calendar date to derive PDH/PDL/PDC & ORB (09:15–09:30 IST)
+    const dayMap = new Map();
+    for (const c of candles) {
+      const info = getCandleISTDateInfo(c.time);
+      if (!info) continue;
+      if (!dayMap.has(info.dateKey)) dayMap.set(info.dateKey, []);
+      dayMap.get(info.dateKey).push({ candle: c, info });
+    }
+
+    const sortedDates = Array.from(dayMap.keys()).sort();
+    if (sortedDates.length >= 2) {
+      const latestDay = sortedDates[sortedDates.length - 1];
+      const prevDay = sortedDates[sortedDates.length - 2];
+      const prevBars = dayMap.get(prevDay) || [];
+      const todayBars = dayMap.get(latestDay) || [];
+
+      if (prevBars.length > 0 && pdh == null) {
+        pdh = +Math.max(...prevBars.map(x => x.candle.high)).toFixed(2);
+        pdl = +Math.min(...prevBars.map(x => x.candle.low)).toFixed(2);
+        pdc = +prevBars[prevBars.length - 1].candle.close.toFixed(2);
+      }
+      if (todayBars.length > 0) {
+        if (todayOpen == null) {
+          todayOpen = +todayBars[0].candle.open.toFixed(2);
+        }
+        // Opening Range (09:15 to 09:30 IST)
+        const orbBars = todayBars.filter(x => x.info.totalMinutes >= 555 && x.info.totalMinutes < 570);
+        if (orbBars.length > 0) {
+          orbHigh = +Math.max(...orbBars.map(x => x.candle.high)).toFixed(2);
+          orbLow = +Math.min(...orbBars.map(x => x.candle.low)).toFixed(2);
+        }
+      }
+    }
+
+    if (quote) {
+      if (pdc == null && typeof quote.previousClose === 'number' && quote.previousClose > 0) {
+        pdc = +quote.previousClose.toFixed(2);
+      }
+      if (todayOpen == null && typeof quote.open === 'number' && quote.open > 0 && !sessionInfo.isPreMarket) {
+        todayOpen = +quote.open.toFixed(2);
+      } else if (sessionInfo.isPreMarket && typeof quote.open === 'number' && quote.open > 0 && quote.open !== pdc) {
+        todayOpen = +quote.open.toFixed(2);
+      }
+    }
+
+    return {
+      pdh,
+      pdl,
+      pdc,
+      todayOpen,
+      orbHigh,
+      orbLow,
+      vwap: vwapValue != null ? +vwapValue.toFixed(2) : null,
+      multiDayCount: sortedDates.length,
+    };
+  }
+
+  /**
+   * Evaluate Higher-Timeframe (1D) Structural Alignment (SMA20, SMA50, RSI)
+   */
+  function evaluateHigherTimeframe(dailyCandles) {
+    if (!Array.isArray(dailyCandles) || dailyCandles.length < 20 || !IndicatorsModule) {
+      return { available: false, trend: 'unknown', score: 0, sma20: null, sma50: null, rsi: null, summary: null };
+    }
+
+    const dCloses = dailyCandles.map(c => c.close);
+    const dSma20 = IndicatorsModule.sma(dCloses, 20);
+    const dSma50 = IndicatorsModule.sma(dCloses, 50);
+    const dRsi = IndicatorsModule.rsi(dCloses, 14);
+    const idx = dCloses.length - 1;
+
+    const close = dCloses[idx];
+    const s20 = dSma20[idx];
+    const s50 = dSma50[idx];
+    const r14 = dRsi[idx];
+
+    let points = 0;
+    if (s20 != null) {
+      points += (close >= s20 ? 18 : -18);
+      if (s50 == null && idx >= 5 && dSma20[idx - 5] != null) {
+        points += (s20 >= dSma20[idx - 5] ? 15 : -15);
+      }
+    }
+    if (s50 != null) points += (close >= s50 ? 15 : -15);
+    if (s20 != null && s50 != null) points += (s20 >= s50 ? 15 : -15);
+    if (r14 != null) {
+      if (r14 >= 55) points += 10;
+      else if (r14 <= 42) points -= 10;
+    }
+
+    const trend = points >= 20 ? 'uptrend' : points <= -20 ? 'downtrend' : 'sideways';
+    const summary = `1D Structure is **${trend.toUpperCase()}**` +
+      (s20 != null ? ` (Close ${close >= s20 ? 'above' : 'below'} 1D SMA20 ₹${s20.toFixed(2)})` : '') +
+      (r14 != null ? `, 1D RSI ${r14.toFixed(1)}` : '');
+
+    return {
+      available: true,
+      trend,
+      score: Math.max(-50, Math.min(50, points)),
+      sma20: s20 != null ? +s20.toFixed(2) : null,
+      sma50: s50 != null ? +s50.toFixed(2) : null,
+      rsi: r14 != null ? +r14.toFixed(1) : null,
+      summary,
+    };
+  }
+
+  /**
+   * Evaluate 9:00 AM Global, Benchmark & India VIX Cues
+   */
+  function evaluateMacroCues(marketContext) {
+    if (!marketContext) {
+      return { available: false, vix: null, vixRegime: 'NORMAL', niftyPct: null, globalAvgPct: null, score: 0, items: [], warnings: [], summary: null };
+    }
+
+    const cues = Array.isArray(marketContext.cues) ? marketContext.cues : [];
+    const findCue = (sym) => cues.find(c => c.symbol === sym);
+
+    const vixCue = findCue('^INDIAVIX') || marketContext.indiaVix || null;
+    const niftyCue = findCue('^NSEI') || marketContext.nifty50 || null;
+    const bankNiftyCue = findCue('^NSEBANK') || null;
+
+    const vix = vixCue && typeof vixCue.price === 'number' ? +vixCue.price.toFixed(2) : (typeof marketContext.vix === 'number' ? marketContext.vix : null);
+    const niftyPct = niftyCue && typeof niftyCue.percentChange === 'number' ? +niftyCue.percentChange.toFixed(2) : (typeof marketContext.niftyPct === 'number' ? marketContext.niftyPct : null);
+
+    const globalPeers = cues.filter(c => c.category === 'us' || c.category === 'asia' || ['^GSPC', '^IXIC', '^N225', '^HSI'].includes(c.symbol));
+    let globalAvgPct = null;
+    if (globalPeers.length > 0) {
+      globalAvgPct = +(globalPeers.reduce((s, c) => s + (c.percentChange || 0), 0) / globalPeers.length).toFixed(2);
+    } else if (typeof marketContext.globalPct === 'number') {
+      globalAvgPct = +marketContext.globalPct.toFixed(2);
+    }
+
+    let vixRegime = 'NORMAL';
+    let score = 0;
+    const warnings = [];
+
+    if (vix != null) {
+      if (vix < 13) {
+        vixRegime = 'CALM';
+        score += 5;
+      } else if (vix > 18) {
+        vixRegime = 'ELEVATED';
+        score -= 12;
+        warnings.push(`⚠️ **India VIX elevated (${vix})** — expect wider intraday swings; size positions conservatively.`);
+      }
+    }
+
+    if (niftyPct != null) {
+      if (niftyPct >= 0.45) score += 18;
+      else if (niftyPct <= -0.75) {
+        score -= 22;
+        warnings.push(`⚠️ **Benchmark NIFTY 50 weak (${niftyPct}%)** — long setups face broader market headwind.`);
+      } else if (niftyPct <= -0.35) {
+        score -= 12;
+      }
+    }
+
+    if (globalAvgPct != null) {
+      if (globalAvgPct >= 0.5) score += 15;
+      else if (globalAvgPct <= -0.5) score -= 15;
+    }
+
+    const crudeCue = findCue('BZ=F');
+    if (crudeCue && crudeCue.percentChange >= 2.5) {
+      score -= 8;
+      warnings.push(`⚠️ **Brent Crude surging (+${crudeCue.percentChange}%)** — macro inflation headwind for Indian equities.`);
+    }
+
+    const inrCue = findCue('INR=X');
+    if (inrCue && inrCue.percentChange >= 0.4) {
+      score -= 6;
+      warnings.push(`⚠️ **USD/INR weakening (+${inrCue.percentChange}%)** — monitor FII outflow pressure.`);
+    }
+
+    const available = vix != null || niftyPct != null || globalAvgPct != null || cues.length > 0;
+    const parts = [];
+    if (niftyPct != null) parts.push(`NIFTY ${niftyPct >= 0 ? '+' : ''}${niftyPct}%`);
+    if (bankNiftyCue && typeof bankNiftyCue.percentChange === 'number') parts.push(`BANKNIFTY ${bankNiftyCue.percentChange >= 0 ? '+' : ''}${bankNiftyCue.percentChange}%`);
+    if (vix != null) parts.push(`VIX ${vix} (${vixRegime})`);
+    if (globalAvgPct != null) parts.push(`Global ${globalAvgPct >= 0 ? '+' : ''}${globalAvgPct}%`);
+
+    return {
+      available,
+      vix,
+      vixRegime,
+      niftyPct,
+      globalAvgPct,
+      score: Math.max(-50, Math.min(50, score)),
+      items: cues,
+      warnings,
+      summary: parts.length ? parts.join(' | ') : null,
+    };
+  }
+
+  /**
+   * 9:00 AM IST Pre-Market Survey & Opening Structure Analysis
+   * Combines Global/VIX cues, 1D HTF structure, PDH/PDL/PDC levels, Gap classification, and ORB/VWAP control
+   */
+  function analyzePreMarketSurvey(candles, symbol, options = {}, context = {}) {
+    const lastClose = context.lastClose || (candles.length ? candles[candles.length - 1].close : 0);
+    const currentATR = context.currentATR || (lastClose * 0.015);
+    const srLevels = context.srLevels || { support: [], resistance: [] };
+    const sessionInfo = context.sessionInfo || getIntradaySessionInfo(options.currentTime || new Date());
+
+    const keyLevelsRaw = extractOpeningReferenceLevels(candles, options, context.vwapValue, sessionInfo);
+    const htf = evaluateHigherTimeframe(options.dailyCandles);
+    const macro = evaluateMacroCues(options.marketContext);
+
+    const { pdh, pdl, pdc, todayOpen, orbHigh, orbLow, vwap } = keyLevelsRaw;
+
+    // Gap Classification relative to PDC
+    let gapPct = null;
+    let gapType = 'UNKNOWN';
+    let gapLabel = 'No Gap Data';
+    let gapScore = 0;
+    let gamePlan = '';
+    const warnings = [...macro.warnings];
+
+    const openRef = todayOpen || (sessionInfo.isPreMarket ? lastClose : null);
+    if (pdc && pdc > 0 && openRef && openRef > 0) {
+      gapPct = +(((openRef - pdc) / pdc) * 100).toFixed(2);
+      const absGap = Math.abs(gapPct);
+
+      if (absGap < 0.30) {
+        gapType = 'FLAT';
+        gapLabel = `Flat Open (${gapPct >= 0 ? '+' : ''}${gapPct}%)`;
+      } else if (gapPct >= 0.30 && gapPct <= 1.50) {
+        gapType = 'MODERATE_GAP_UP';
+        gapLabel = `Moderate Gap-Up (+${gapPct}%)`;
+      } else if (gapPct > 1.50) {
+        gapType = 'LARGE_GAP_UP';
+        gapLabel = `Large Gap-Up (+${gapPct}%)`;
+      } else if (gapPct <= -0.30 && gapPct >= -1.50) {
+        gapType = 'MODERATE_GAP_DOWN';
+        gapLabel = `Moderate Gap-Down (${gapPct}%)`;
+      } else {
+        gapType = 'LARGE_GAP_DOWN';
+        gapLabel = `Large Gap-Down (${gapPct}%)`;
+      }
+    }
+
+    // Structure & VWAP / ORB / PDH-PDL scoring
+    if (gapType === 'FLAT') {
+      if (pdh && lastClose > pdh && (!vwap || lastClose >= vwap)) {
+        gapScore += 30;
+        gamePlan = `Flat open breakout above **PDH ₹${pdh.toFixed(2)}**${vwap ? ` & VWAP ₹${vwap.toFixed(2)}` : ''} — bullish continuation bias.`;
+      } else if (pdl && lastClose < pdl && (!vwap || lastClose <= vwap)) {
+        gapScore -= 30;
+        gamePlan = `Flat open breakdown below **PDL ₹${pdl.toFixed(2)}**${vwap ? ` & VWAP ₹${vwap.toFixed(2)}` : ''} — bearish pressure.`;
+      } else {
+        gamePlan = `Flat open inside PDH–PDL (${pdl ? `₹${pdl.toFixed(2)}` : '—'} – ${pdh ? `₹${pdh.toFixed(2)}` : '—'}): trade confirmed ORB breakout or VWAP pullback after 09:15 IST.`;
+      }
+    } else if (gapType === 'MODERATE_GAP_UP') {
+      const abovePDH = !pdh || lastClose >= pdh;
+      const aboveVWAP = !vwap || lastClose >= vwap;
+      if (abovePDH && aboveVWAP) {
+        gapScore += 25;
+        gamePlan = `Moderate gap-up (+${gapPct}%) holding above PDH/VWAP — watch first 15m close for gap-and-go continuation.`;
+      } else {
+        gapScore -= 12;
+        gamePlan = `Moderate gap-up (+${gapPct}%) slipping below VWAP/PDH — wait for base formation or gap-fill support.`;
+      }
+    } else if (gapType === 'LARGE_GAP_UP') {
+      gapScore -= 20;
+      warnings.push(`⚠️ **Large Gap-Up (+${gapPct}%)** — high profit-booking risk at open; avoid chasing until 15m candle stabilizes above VWAP.`);
+      gamePlan = `Large gap-up (+${gapPct}%): avoid chasing open; wait for pullback/retest of VWAP${vwap ? ` (₹${vwap.toFixed(2)})` : ''} or ORB High.`;
+    } else if (gapType === 'MODERATE_GAP_DOWN') {
+      const belowPDL = !pdl || lastClose <= pdl;
+      const belowVWAP = !vwap || lastClose <= vwap;
+      if (belowPDL && belowVWAP) {
+        gapScore -= 25;
+        gamePlan = `Moderate gap-down (${gapPct}%) holding below PDL/VWAP — sellers remain in control.`;
+      } else {
+        gapScore += 15;
+        gamePlan = `Moderate gap-down (${gapPct}%) reclaiming VWAP — watch for short-covering recovery toward PDC${pdc ? ` (₹${pdc.toFixed(2)})` : ''}.`;
+      }
+    } else if (gapType === 'LARGE_GAP_DOWN') {
+      gapScore += 12;
+      warnings.push(`⚠️ **Large Gap-Down (${gapPct}%)** — oversold open; avoid fresh shorts at lows until bounce resistance fails.`);
+      gamePlan = `Large gap-down (${gapPct}%): expect opening volatility; wait for 15m structure stabilization near PDL/Support.`;
+    } else if (pdh || pdl) {
+      gamePlan = `Watch key levels: PDH ₹${pdh ? pdh.toFixed(2) : '—'} and PDL ₹${pdl ? pdl.toFixed(2) : '—'} with first 15m candle confirmation.`;
+    } else {
+      gamePlan = `Await 09:15 IST opening range confirmation with VWAP & nearest S/R levels.`;
+    }
+
+    // ORB Breakout / Breakdown boost
+    if (orbHigh && orbLow && !sessionInfo.isPreMarket) {
+      if (lastClose > orbHigh && (!vwap || lastClose > vwap)) gapScore += 15;
+      else if (lastClose < orbLow && (!vwap || lastClose < vwap)) gapScore -= 15;
+    }
+
+    // Active weighted pre-market score (only weights available pillars so absent inputs don't wash out signal)
+    let weightedSum = 0;
+    let totalWeight = 0;
+
+    if (macro.available) {
+      weightedSum += macro.score * 0.35;
+      totalWeight += 0.35;
+    }
+    if (htf.available) {
+      weightedSum += htf.score * 0.35;
+      totalWeight += 0.35;
+    }
+    if (gapType !== 'UNKNOWN' || (pdh != null && pdl != null)) {
+      weightedSum += gapScore * 0.45;
+      totalWeight += 0.45;
+    }
+
+    const normalizedScore = totalWeight > 0
+      ? Math.max(-100, Math.min(100, Math.round((weightedSum / totalWeight) * 1.4)))
+      : 0;
+
+    const hasSurveyContext = macro.available || htf.available || gapType !== 'UNKNOWN' || (pdh != null && pdl != null);
+    const preMarketBias = normalizedScore >= 18 ? 'BULLISH' : normalizedScore <= -18 ? 'BEARISH' : 'NEUTRAL';
+    const readinessConfidence = Math.min(92, Math.max(46, Math.round(52 + Math.abs(normalizedScore) * 0.42)));
+
+    const nearestSupport = srLevels.support && srLevels.support[0] ? +srLevels.support[0].toFixed(2) : pdl;
+    const nearestResistance = srLevels.resistance && srLevels.resistance[0] ? +srLevels.resistance[0].toFixed(2) : pdh;
+
+    const checklist = [
+      {
+        label: '1. GLOBAL & VIX',
+        status: macro.score > 10 ? 'bullish' : macro.score < -10 ? 'bearish' : (macro.vixRegime === 'ELEVATED' ? 'warning' : 'neutral'),
+        text: macro.summary || 'Global/India VIX cues pending — monitor NIFTY 50 open & VIX at 09:00 IST.',
+      },
+      {
+        label: '2. 1D STRUCTURE',
+        status: htf.trend === 'uptrend' ? 'bullish' : htf.trend === 'downtrend' ? 'bearish' : 'neutral',
+        text: htf.summary || `Higher timeframe structure neutral around ₹${lastClose.toFixed(2)}.`,
+      },
+      {
+        label: '3. KEY LEVELS (PDH/PDL)',
+        status: pdh && lastClose > pdh ? 'bullish' : pdl && lastClose < pdl ? 'bearish' : 'neutral',
+        text: `PDH: **₹${pdh != null ? pdh.toFixed(2) : '—'}** | PDL: **₹${pdl != null ? pdl.toFixed(2) : '—'}** | PDC: **₹${pdc != null ? pdc.toFixed(2) : '—'}**${vwap ? ` | VWAP: **₹${vwap.toFixed(2)}**` : ''}.`,
+      },
+      {
+        label: '4. OPENING GAME PLAN',
+        status: gapType.includes('LARGE') ? 'warning' : normalizedScore >= 18 ? 'bullish' : normalizedScore <= -18 ? 'bearish' : 'neutral',
+        text: `**${gapLabel}** — ${gamePlan}`,
+      },
+    ];
+
+    let primaryReason = null;
+    if (hasSurveyContext) {
+      const bits = [];
+      if (gapType !== 'UNKNOWN') bits.push(gapLabel);
+      if (htf.available) bits.push(`1D: ${htf.trend}`);
+      if (macro.vix != null) bits.push(`VIX: ${macro.vix}`);
+      if (pdh != null && pdl != null) bits.push(`PDH ₹${pdh.toFixed(2)} / PDL ₹${pdl.toFixed(2)}`);
+      primaryReason = `🌅 **9:00 AM Pre-Market Survey (${preMarketBias}):** ${bits.join(' | ')}.`;
+    }
+
+    return {
+      hasSurveyContext,
+      preMarketScore: normalizedScore,
+      preMarketBias,
+      readinessConfidence,
+      gapType,
+      gapLabel,
+      gapPct,
+      gamePlan,
+      primaryReason,
+      warnings,
+      keyLevels: {
+        pdh,
+        pdl,
+        pdc,
+        todayOpen,
+        orbHigh,
+        orbLow,
+        vwap,
+        nearestSupport,
+        nearestResistance,
+      },
+      higherTimeframe: htf,
+      macroCues: macro,
+      checklist,
     };
   }
 
@@ -1576,6 +2080,7 @@ const Predictions = (() => {
 
   return {
     analyze,
+    analyzePreMarketSurvey,
     buildSummary,
     runTradeLifecycle,
     getIntradaySessionInfo,

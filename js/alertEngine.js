@@ -166,6 +166,7 @@ const AlertEngine = (() => {
     if (audio && typeof audio.onStateChange === 'function') {
       audio.onStateChange(() => {
         updateNavbarBadges();
+        syncAudioModalControls();
       });
     }
 
@@ -582,8 +583,9 @@ const AlertEngine = (() => {
     saveToStorage();
 
     // Play quick chime acknowledgment
-    if (typeof AudioAlerts !== 'undefined') {
-      AudioAlerts.play('entry-trigger');
+    const audioMod = getAudioAlertsModule();
+    if (audioMod && typeof audioMod.play === 'function') {
+      audioMod.play('entry-trigger');
     }
 
     // Feedback Toast
@@ -1317,6 +1319,10 @@ const AlertEngine = (() => {
 
   function openAlertsCenter() {
     injectAlertsCenterModal();
+    const audio = getAudioAlertsModule();
+    if (audio && typeof audio.unlock === 'function') {
+      audio.unlock();
+    }
     const modal = document.getElementById('kdelta-alerts-modal');
     if (modal) {
       modal.style.display = 'flex';
@@ -1331,17 +1337,74 @@ const AlertEngine = (() => {
     if (modal) modal.style.display = 'none';
   }
 
+  function syncAudioModalControls() {
+    if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+    const audio = getAudioAlertsModule();
+    if (!audio || typeof audio.getSettings !== 'function') return;
+    const s = audio.getSettings();
+    const muteCb = document.getElementById('modal-audio-mute-cb');
+    const volRange = document.getElementById('modal-audio-vol');
+    const volText = document.getElementById('modal-audio-vol-text');
+    const statusBadge = document.getElementById('modal-audio-status-badge');
+
+    if (muteCb) muteCb.checked = !s.isMuted;
+    if (volRange) volRange.value = s.volume;
+    if (volText) volText.textContent = `${Math.round(s.volume * 100)}%`;
+    if (statusBadge) {
+      if (s.isMuted) {
+        statusBadge.textContent = 'MUTED';
+        statusBadge.className = 'audio-engine-badge badge--muted';
+      } else if (s.audioState === 'running') {
+        statusBadge.textContent = 'SOUND READY';
+        statusBadge.className = 'audio-engine-badge badge--ready';
+      } else {
+        statusBadge.textContent = 'TAP TO TEST';
+        statusBadge.className = 'audio-engine-badge badge--pending';
+      }
+    }
+  }
+
+  function testChimeFromModal(type, btnEl) {
+    const audio = getAudioAlertsModule();
+    if (!audio) return;
+    if (typeof audio.unlock === 'function') {
+      audio.unlock();
+    }
+    if (typeof audio.testChime === 'function') {
+      audio.testChime(type);
+    } else if (typeof audio.play === 'function') {
+      audio.play(type, true);
+    }
+    if (btnEl && btnEl.classList) {
+      btnEl.classList.add('is-playing');
+      setTimeout(() => btnEl.classList.remove('is-playing'), 450);
+    }
+    setTimeout(syncAudioModalControls, 60);
+  }
+
   function renderAlertsCenterContent() {
     const content = document.getElementById('alerts-drawer-content');
     if (!content) return;
 
-    const audioSettings = typeof AudioAlerts !== 'undefined' ? AudioAlerts.getSettings() : { isMuted: false, volume: 0.7 };
+    const audio = getAudioAlertsModule();
+    const audioSettings = audio && typeof audio.getSettings === 'function'
+      ? audio.getSettings()
+      : { isMuted: false, volume: 0.7, audioState: 'uninitialized' };
     const perm = typeof Notification !== 'undefined' ? Notification.permission : 'unsupported';
+    const badgeStateClass = audioSettings.isMuted
+      ? 'badge--muted'
+      : (audioSettings.audioState === 'running' ? 'badge--ready' : 'badge--pending');
+    const badgeLabel = audioSettings.isMuted
+      ? 'MUTED'
+      : (audioSettings.audioState === 'running' ? 'SOUND READY' : 'TAP TO TEST');
 
     content.innerHTML = `
       <!-- Audio Settings Bar -->
       <div class="alerts-section">
-        <div class="alerts-section-title">Audio Alert Engine</div>
+        <div class="alerts-section-title">
+          <span>Audio Alert Engine</span>
+          <span class="audio-engine-badge ${badgeStateClass}" id="modal-audio-status-badge">${badgeLabel}</span>
+        </div>
         <div class="alerts-audio-card">
           <div class="audio-ctrl-row">
             <label class="audio-switch-label">
@@ -1349,28 +1412,30 @@ const AlertEngine = (() => {
               <span>Audible Sound Chimes</span>
             </label>
             <div class="audio-vol-wrap">
-              <span class="audio-vol-text">${Math.round(audioSettings.volume * 100)}%</span>
-              <input type="range" min="0" max="1" step="0.05" value="${audioSettings.volume}" id="modal-audio-vol" oninput="AudioAlerts.setVolume(this.value); document.querySelector('.audio-vol-text').textContent = Math.round(this.value*100)+'%';">
+              <span class="audio-vol-text" id="modal-audio-vol-text">${Math.round(audioSettings.volume * 100)}%</span>
+              <input type="range" min="0" max="1" step="0.05" value="${audioSettings.volume}" id="modal-audio-vol"
+                oninput="AudioAlerts.setVolume(this.value); const vt = document.getElementById('modal-audio-vol-text'); if (vt) vt.textContent = Math.round(this.value*100)+'%';"
+                onchange="AlertEngine.testChimeFromModal('price-up', null)">
             </div>
           </div>
 
           <div class="chime-test-buttons">
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('target-hit')" title="Test TP1/TP2 Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('target-hit', this)" title="Test TP1/TP2 Chime">
               <span>Target Hit (TP1)</span>
             </button>
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('entry-trigger')" title="Test Entry Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('entry-trigger', this)" title="Test Entry Chime">
               <span>Entry Breach</span>
             </button>
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('stop-hit')" title="Test Stop Loss Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('stop-hit', this)" title="Test Stop Loss Chime">
               <span>Stop Loss Warning</span>
             </button>
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('high-conviction')" title="Test High Conviction Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('high-conviction', this)" title="Test High Conviction Chime">
               <span>>80% Setup Pulse</span>
             </button>
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('price-up')" title="Test Upward Price Movement Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('price-up', this)" title="Test Upward Price Movement Chime">
               <span>Price Up Sound</span>
             </button>
-            <button class="btn-chime-test" onclick="AudioAlerts.testChime('price-down')" title="Test Downward Price Movement Chime">
+            <button class="btn-chime-test" onclick="AlertEngine.testChimeFromModal('price-down', this)" title="Test Downward Price Movement Chime">
               <span>Price Down Sound</span>
             </button>
           </div>
@@ -1590,6 +1655,7 @@ const AlertEngine = (() => {
     requestNotificationPermission,
     openAlertsCenter,
     closeAlertsCenter,
+    testChimeFromModal,
     handleAddCustomFromModal,
     triggerTestNotification,
     getActiveAlerts: () => activeAlerts,

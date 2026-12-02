@@ -23,6 +23,7 @@ const ChartManager = (() => {
   let pendingCandles = null;
   let cachedTradeMarkers = [];
   let cachedPatternMarkers = [];
+  let resizeObserver = null;
 
   const OVERLAY_CONFIGS = {
     sma20: { color: '#f59e0b', lineWidth: 2, title: 'SMA 20' },
@@ -102,6 +103,10 @@ const ChartManager = (() => {
         textColor: textColor,
         fontSize: 11,
         fontFamily: "'JetBrains Mono', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+        attributionLogo: false,
+      },
+      watermark: {
+        visible: false,
       },
       localization: {
         priceFormatter: price => '₹' + price.toFixed(2),
@@ -234,12 +239,19 @@ const ChartManager = (() => {
       updateOHLCDisplay(bar);
     });
 
+    // Clean up previous listeners & observers if re-initializing
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch (e) {}
+      resizeObserver = null;
+    }
+    window.removeEventListener('resize', handleResize);
+
     // Handle responsive resize with ResizeObserver for immediate auto-adjust
     if (window.ResizeObserver && container) {
-      const ro = new ResizeObserver(() => {
+      resizeObserver = new ResizeObserver(() => {
         handleResize();
       });
-      ro.observe(container);
+      resizeObserver.observe(container);
     }
 
     window.addEventListener('resize', handleResize);
@@ -253,7 +265,8 @@ const ChartManager = (() => {
   }
 
   function handleResize() {
-    if (chart && containerEl) {
+    if (!chart || !containerEl) return;
+    try {
       const w = containerEl.clientWidth;
       const h = containerEl.clientHeight;
       if (w > 0 && h > 0) {
@@ -263,6 +276,8 @@ const ChartManager = (() => {
         });
         chart.timeScale().fitContent();
       }
+    } catch (e) {
+      console.warn('handleResize error:', e);
     }
   }
 
@@ -280,14 +295,14 @@ const ChartManager = (() => {
       return;
     }
 
-    const isUp = bar.close >= bar.open;
+    const isUp = Number(bar.close || 0) >= Number(bar.open || 0);
     const colorClass = isUp ? 'price-up' : 'price-down';
 
     ohlcEl.innerHTML = `
-      <span style="color:var(--text-muted)">O:</span> <strong>₹${bar.open.toFixed(2)}</strong>
-      <span style="color:var(--text-muted);margin-left:8px">H:</span> <strong>₹${bar.high.toFixed(2)}</strong>
-      <span style="color:var(--text-muted);margin-left:8px">L:</span> <strong>₹${bar.low.toFixed(2)}</strong>
-      <span style="color:var(--text-muted);margin-left:8px">C:</span> <strong class="${colorClass}">₹${bar.close.toFixed(2)}</strong>
+      <span style="color:var(--text-muted)">O:</span> <strong>₹${Number(bar.open || 0).toFixed(2)}</strong>
+      <span style="color:var(--text-muted);margin-left:8px">H:</span> <strong>₹${Number(bar.high || 0).toFixed(2)}</strong>
+      <span style="color:var(--text-muted);margin-left:8px">L:</span> <strong>₹${Number(bar.low || 0).toFixed(2)}</strong>
+      <span style="color:var(--text-muted);margin-left:8px">C:</span> <strong class="${colorClass}">₹${Number(bar.close || 0).toFixed(2)}</strong>
     `;
   }
 
@@ -361,7 +376,7 @@ const ChartManager = (() => {
 
     if (isIntraday) {
       try {
-        chart.timeScale().scrollToRealtime();
+        chart.timeScale().scrollToRealTime();
       } catch (e) {
         chart.timeScale().fitContent();
       }
@@ -898,16 +913,11 @@ const ChartManager = (() => {
   }
 
   function addSrPriceLine(options) {
-    if (candleSeries) {
+    const targetSeries = (currentChartType === 'line' ? lineSeries : candleSeries) || candleSeries;
+    if (targetSeries) {
       try {
-        const line = candleSeries.createPriceLine(options);
-        srPriceLines.push({ series: candleSeries, line });
-      } catch (e) {}
-    }
-    if (lineSeries) {
-      try {
-        const line = lineSeries.createPriceLine(options);
-        srPriceLines.push({ series: lineSeries, line });
+        const line = targetSeries.createPriceLine(options);
+        srPriceLines.push({ series: targetSeries, line });
       } catch (e) {}
     }
   }
@@ -956,6 +966,7 @@ const ChartManager = (() => {
       layout: {
         background: { type: 'solid', color: '#080b11' },
         textColor: '#94a3b8',
+        attributionLogo: false,
       },
     });
   }
@@ -974,18 +985,6 @@ const ChartManager = (() => {
       return containerEl.querySelector('canvas');
     }
     return null;
-  }
-
-  function handleResize() {
-    if (!chart || !containerEl) return;
-    try {
-      chart.applyOptions({
-        width: containerEl.clientWidth || 800,
-        height: containerEl.clientHeight || 560,
-      });
-    } catch (e) {
-      console.warn('handleResize error:', e);
-    }
   }
 
   function autoFit() {
@@ -1084,6 +1083,12 @@ const ChartManager = (() => {
   }
 
   function destroy() {
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch (e) {}
+      resizeObserver = null;
+    }
+    window.removeEventListener('resize', handleResize);
+
     if (chart) {
       try {
         chart.remove();

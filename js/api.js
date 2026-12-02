@@ -367,6 +367,19 @@ const API = (() => {
   }
 
   /**
+   * Fetch 9:00 AM Pre-Market Global, Benchmark & VIX Cues
+   */
+  async function fetchPreMarketCues() {
+    try {
+      const data = await apiFetch('/api/market/premarket');
+      return data || { cues: [] };
+    } catch (err) {
+      console.warn('fetchPreMarketCues error:', err);
+      return { cues: [] };
+    }
+  }
+
+  /**
    * Fetch top market movers (real-time gainers & decliners across NSE)
    */
   async function fetchMovers() {
@@ -528,6 +541,7 @@ const API = (() => {
     fetchQuote,
     fetchMultipleQuotes,
     fetchMarketIndices,
+    fetchPreMarketCues,
     fetchMovers,
     searchSymbol,
     fetchWatchlist,

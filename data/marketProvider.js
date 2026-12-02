@@ -353,6 +353,10 @@ class BaseMarketProvider extends EventEmitter {
     throw new Error('getMarketMovers() must be implemented');
   }
 
+  async getPreMarketCues() {
+    return [];
+  }
+
   subscribe(symbol) {}
   unsubscribe(symbol) {}
 }
@@ -828,6 +832,62 @@ class YahooMarketProvider extends BaseMarketProvider {
 
     this._setCache(cacheKey, payload);
     return payload;
+  }
+
+  /**
+   * Fetch 9:00 AM IST Pre-Market Global, Index & Macro Cues
+   * Returns authentic benchmark, volatility, overnight US/Asia, and macro quotes
+   */
+  async getPreMarketCues() {
+    const cacheKey = 'premarket_cues';
+    const cached = this._getCached(cacheKey, 60000);
+    if (cached) return cached;
+
+    const cueDefinitions = [
+      { symbol: '^NSEI', name: 'NIFTY 50', category: 'india' },
+      { symbol: '^NSEBANK', name: 'BANK NIFTY', category: 'india' },
+      { symbol: '^INDIAVIX', name: 'India VIX', category: 'volatility' },
+      { symbol: '^GSPC', name: 'S&P 500', category: 'us' },
+      { symbol: '^IXIC', name: 'Nasdaq', category: 'us' },
+      { symbol: '^N225', name: 'Nikkei 225', category: 'asia' },
+      { symbol: '^HSI', name: 'Hang Seng', category: 'asia' },
+      { symbol: 'INR=X', name: 'USD / INR', category: 'macro' },
+      { symbol: 'BZ=F', name: 'Brent Crude', category: 'macro' },
+    ];
+
+    const symbols = cueDefinitions.map(c => c.symbol);
+    let quotesMap = new Map();
+
+    try {
+      const rawQuotes = await withTimeout(yf.quote(symbols), 5500, []);
+      const quotesList = Array.isArray(rawQuotes) ? rawQuotes : (rawQuotes ? [rawQuotes] : []);
+      quotesList.forEach(q => {
+        if (q && q.symbol) quotesMap.set(q.symbol, q);
+      });
+    } catch (e) {
+      console.warn('Pre-market cues fetch failed:', e.message);
+    }
+
+    const cues = [];
+    for (const def of cueDefinitions) {
+      const q = quotesMap.get(def.symbol);
+      if (q && q.regularMarketPrice != null) {
+        cues.push({
+          symbol: def.symbol,
+          name: def.name,
+          category: def.category,
+          price: parseFloat(q.regularMarketPrice.toFixed(2)),
+          change: parseFloat((q.regularMarketChange || 0).toFixed(2)),
+          percentChange: parseFloat((q.regularMarketChangePercent || 0).toFixed(2)),
+          previousClose: q.regularMarketPreviousClose != null ? parseFloat(q.regularMarketPreviousClose.toFixed(2)) : null,
+        });
+      }
+    }
+
+    if (cues.length > 0) {
+      this._setCache(cacheKey, cues);
+    }
+    return cues;
   }
 
   /**

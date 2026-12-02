@@ -309,21 +309,21 @@ const Indicators = (() => {
 
     const currentPrice = candles[candles.length - 1].close;
 
-    // Cluster support levels below current price
-    const supportLevels = pivotLows
+    // Cluster support levels below current price (deduplicated)
+    const rawSupport = pivotLows
       .map(p => p.price)
       .filter(p => p < currentPrice)
       .sort((a, b) => b - a)
-      .slice(0, 3)
       .map(p => parseFloat(p.toFixed(2)));
+    const supportLevels = Array.from(new Set(rawSupport)).slice(0, 3);
 
-    // Cluster resistance levels above current price
-    const resistanceLevels = pivotHighs
+    // Cluster resistance levels above current price (deduplicated)
+    const rawResistance = pivotHighs
       .map(p => p.price)
       .filter(p => p > currentPrice)
       .sort((a, b) => a - b)
-      .slice(0, 3)
       .map(p => parseFloat(p.toFixed(2)));
+    const resistanceLevels = Array.from(new Set(rawResistance)).slice(0, 3);
 
     return {
       support: supportLevels.length ? supportLevels : [parseFloat((currentPrice * 0.98).toFixed(2))],

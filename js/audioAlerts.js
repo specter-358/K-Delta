@@ -8,7 +8,7 @@ const AudioAlerts = (() => {
   let isMuted = false;
   let volume = 0.7; // 0.0 to 1.0
 
-  // Load preferences from localStorage
+  // Load preferences from localStorage safely
   try {
     const savedMuted = localStorage.getItem('kdelta_audio_muted');
     if (savedMuted !== null) {
@@ -16,42 +16,71 @@ const AudioAlerts = (() => {
     }
     const savedVol = localStorage.getItem('kdelta_audio_volume');
     if (savedVol !== null) {
-      volume = Math.max(0, Math.min(1, parseFloat(savedVol)));
+      const parsedVol = parseFloat(savedVol);
+      if (Number.isFinite(parsedVol)) {
+        volume = Math.max(0, Math.min(1, parsedVol));
+      }
     }
   } catch (e) {
     console.warn('[AudioAlerts] LocalStorage unavailable for audio settings:', e);
   }
 
   /**
-   * Safe AudioContext initialization & autoplay unlock
+   * Safe AudioContext initialization
    */
   function getAudioContext() {
+    if (typeof window === 'undefined') return null;
+    if (audioCtx && audioCtx.state === 'closed') {
+      audioCtx = null;
+    }
     if (!audioCtx) {
       const AudioContextClass = window.AudioContext || window.webkitAudioContext;
       if (!AudioContextClass) return null;
       audioCtx = new AudioContextClass();
     }
-    if (audioCtx.state === 'suspended') {
-      audioCtx.resume().catch(() => {});
-    }
     return audioCtx;
   }
 
-  // Unlock AudioContext on first user interaction anywhere on the page
+  /**
+   * Unlock / Resume AudioContext inside a user gesture
+   */
+  function unlock() {
+    const ctx = getAudioContext();
+    if (!ctx) return Promise.resolve(false);
+    if (ctx.state === 'running') {
+      return Promise.resolve(true);
+    }
+    try {
+      return ctx.resume().then(() => {
+        const running = ctx.state === 'running';
+        if (running) {
+          dispatchAudioStateChange();
+        }
+        return running;
+      }).catch(() => false);
+    } catch (e) {
+      return Promise.resolve(false);
+    }
+  }
+
+  // Keep gesture unlock listeners active until AudioContext reaches 'running' state
   function setupAutoplayUnlock() {
-    const unlock = () => {
-      if (audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume().catch(() => {});
-      }
-      document.removeEventListener('click', unlock);
-      document.removeEventListener('keydown', unlock);
-      document.removeEventListener('touchstart', unlock);
-      document.removeEventListener('pointerdown', unlock);
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+    const events = ['click', 'keydown', 'touchstart', 'pointerdown'];
+
+    const removeListeners = () => {
+      events.forEach(evt => document.removeEventListener(evt, onGesture, true));
     };
-    document.addEventListener('click', unlock, { once: true });
-    document.addEventListener('keydown', unlock, { once: true });
-    document.addEventListener('touchstart', unlock, { once: true });
-    document.addEventListener('pointerdown', unlock, { once: true });
+
+    const onGesture = () => {
+      unlock().then((isRunning) => {
+        if (isRunning) {
+          removeListeners();
+        }
+      });
+    };
+
+    events.forEach(evt => document.addEventListener(evt, onGesture, { capture: true, passive: true }));
   }
 
   if (typeof window !== 'undefined') {
@@ -61,23 +90,31 @@ const AudioAlerts = (() => {
   /**
    * Synthesize an acoustic chime with given frequency and envelope
    */
-  function playTone(ctx, freq, startTime, duration, masterGain, type = 'sine', decayFactor = 0.8) {
+  function playTone(ctx, freq, startTime, duration, masterGain, type = 'sine', decayFactor = 0.8, peakGain = 0.35) {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
 
     osc.type = type;
     osc.frequency.setValueAtTime(freq, startTime);
 
-    // Exponential decay envelope
+    // Smooth anti-click exponential decay envelope
+    const safeEnd = startTime + Math.max(0.05, duration * decayFactor);
     gain.gain.setValueAtTime(0.0001, startTime);
-    gain.gain.exponentialRampToValueAtTime(1.0, startTime + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration * decayFactor);
+    gain.gain.exponentialRampToValueAtTime(peakGain, startTime + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, safeEnd);
 
     osc.connect(gain);
     gain.connect(masterGain);
 
+    osc.onended = () => {
+      try {
+        osc.disconnect();
+        gain.disconnect();
+      } catch (e) {}
+    };
+
     osc.start(startTime);
-    osc.stop(startTime + duration);
+    osc.stop(startTime + duration + 0.02);
   }
 
   /**
@@ -124,11 +161,18 @@ const AudioAlerts = (() => {
     osc1.frequency.setValueAtTime(440.0, now); // A4
     osc1.frequency.linearRampToValueAtTime(349.23, now + 0.25); // F4
     gain1.gain.setValueAtTime(0.0001, now);
-    gain1.gain.linearRampToValueAtTime(0.8, now + 0.02);
+    gain1.gain.linearRampToValueAtTime(0.55, now + 0.02);
     gain1.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
 
     osc1.connect(gain1);
     gain1.connect(filter);
+    osc1.onended = () => {
+      try {
+        osc1.disconnect();
+        gain1.disconnect();
+        filter.disconnect();
+      } catch (e) {}
+    };
     osc1.start(now);
     osc1.stop(now + 0.6);
   }
@@ -173,65 +217,86 @@ const AudioAlerts = (() => {
   }
 
   /**
+   * Internal: Schedule oscillators onto a running AudioContext
+   */
+  function scheduleSound(ctx, type, effectiveVol) {
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(Math.max(0.01, Math.min(1, effectiveVol)) * 0.75, ctx.currentTime);
+    masterGain.connect(ctx.destination);
+
+    switch (type) {
+      case 'price-up':
+      case 'price_up':
+      case 'price-upward':
+      case 'up':
+        synthesizePriceUp(ctx, masterGain);
+        break;
+      case 'price-down':
+      case 'price_down':
+      case 'price-downward':
+      case 'down':
+        synthesizePriceDown(ctx, masterGain);
+        break;
+      case 'buy':
+      case 'signal-buy':
+      case 'entry-trigger':
+      case 'entry':
+        synthesizeEntryTrigger(ctx, masterGain);
+        break;
+      case 'sell':
+      case 'signal-sell':
+      case 'target-hit':
+      case 'tp1':
+      case 'tp2':
+        synthesizeTargetHit(ctx, masterGain);
+        break;
+      case 'exit':
+      case 'signal-exit':
+      case 'stop-hit':
+      case 'sl':
+      case 'stop':
+        synthesizeStopHit(ctx, masterGain);
+        break;
+      case 'high-conviction':
+      case 'conviction':
+        synthesizeHighConviction(ctx, masterGain);
+        break;
+      default:
+        synthesizeEntryTrigger(ctx, masterGain);
+        break;
+    }
+  }
+
+  /**
    * Public: Play Chime by Alert Type
    * @param {'target-hit' | 'entry-trigger' | 'stop-hit' | 'high-conviction' | 'price-up' | 'price-down' | 'buy' | 'sell' | 'exit'} type
    * @param {boolean} force - Force play even if muted (used for sound preview buttons)
    */
   function play(type, force = false) {
-    if (isMuted && !force) return;
-    if (volume <= 0.001) return;
+    if (isMuted && !force) return false;
+    const effectiveVol = force ? Math.max(0.25, Number.isFinite(volume) ? volume : 0.7) : volume;
+    if (!Number.isFinite(effectiveVol) || effectiveVol <= 0.001) return false;
 
     try {
       const ctx = getAudioContext();
-      if (!ctx) return;
+      if (!ctx) return false;
 
-      const masterGain = ctx.createGain();
-      masterGain.gain.setValueAtTime(volume * 0.65, ctx.currentTime);
-      masterGain.connect(ctx.destination);
-
-      switch (type) {
-        case 'price-up':
-        case 'price_up':
-        case 'price-upward':
-        case 'up':
-          synthesizePriceUp(ctx, masterGain);
-          break;
-        case 'price-down':
-        case 'price_down':
-        case 'price-downward':
-        case 'down':
-          synthesizePriceDown(ctx, masterGain);
-          break;
-        case 'buy':
-        case 'signal-buy':
-        case 'entry-trigger':
-        case 'entry':
-          synthesizeEntryTrigger(ctx, masterGain);
-          break;
-        case 'sell':
-        case 'signal-sell':
-        case 'target-hit':
-        case 'tp1':
-        case 'tp2':
-          synthesizeTargetHit(ctx, masterGain);
-          break;
-        case 'exit':
-        case 'signal-exit':
-        case 'stop-hit':
-        case 'sl':
-        case 'stop':
-          synthesizeStopHit(ctx, masterGain);
-          break;
-        case 'high-conviction':
-        case 'conviction':
-          synthesizeHighConviction(ctx, masterGain);
-          break;
-        default:
-          synthesizeEntryTrigger(ctx, masterGain);
-          break;
+      if (ctx.state === 'running') {
+        scheduleSound(ctx, type, effectiveVol);
+        return true;
       }
+
+      // If browser suspended AudioContext, resume FIRST before reading ctx.currentTime & scheduling
+      ctx.resume().then(() => {
+        if (ctx.state === 'running') {
+          scheduleSound(ctx, type, effectiveVol);
+          dispatchAudioStateChange();
+        }
+      }).catch(() => {});
+      return true;
     } catch (err) {
       console.warn('[AudioAlerts] Playback error:', err);
+      return false;
     }
   }
 
@@ -274,7 +339,7 @@ const AudioAlerts = (() => {
     syncNavbarButton(isMuted);
     dispatchAudioStateChange();
     if (!isMuted) {
-      play('setup_entry', true);
+      play('entry-trigger', true);
     }
     if (typeof showToast === 'function') {
       showToast(isMuted ? 'Alert audio chimes muted' : 'Alert audio chimes unmuted (Sound ON)', isMuted ? 'info' : 'success');
@@ -287,7 +352,8 @@ const AudioAlerts = (() => {
   }
 
   function setVolume(val) {
-    volume = Math.max(0, Math.min(1, parseFloat(val) || 0));
+    const parsed = parseFloat(val);
+    volume = Number.isFinite(parsed) ? Math.max(0, Math.min(1, parsed)) : 0.7;
     try {
       localStorage.setItem('kdelta_audio_volume', String(volume));
     } catch (e) {}
@@ -299,6 +365,8 @@ const AudioAlerts = (() => {
     return {
       isMuted,
       volume,
+      audioState: audioCtx ? audioCtx.state : 'uninitialized',
+      supported: typeof window !== 'undefined' && !!(window.AudioContext || window.webkitAudioContext),
     };
   }
 
@@ -325,6 +393,7 @@ const AudioAlerts = (() => {
   return {
     play,
     testChime: (type) => play(type, true),
+    unlock,
     setMuted,
     toggleMute,
     setVolume,
