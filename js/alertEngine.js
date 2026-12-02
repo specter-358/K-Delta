@@ -33,13 +33,54 @@ const AlertEngine = (() => {
   const uiListeners = new Set();
 
   const STORAGE_KEY_PUSH_ENABLED = 'kdelta_push_enabled';
+  const STORAGE_KEY_AUTO_SIGNALS = 'kdelta_auto_signal_alerts';
+  const STORAGE_KEY_TICK_SOUNDS = 'kdelta_tick_sounds';
+  const isNodeEnv = typeof process !== 'undefined' && process.versions && process.versions.node;
+
   let isPushEnabled = true;
+  // In browser, default auto background signal popups & price-tick chimes to OFF so users only get alerts they explicitly set
+  let isAutoSignalsEnabled = !!isNodeEnv;
+  let isTickSoundsEnabled = !!isNodeEnv;
   try {
     const saved = localStorage.getItem(STORAGE_KEY_PUSH_ENABLED);
     if (saved !== null) {
       isPushEnabled = saved === 'true';
     }
+    const savedAuto = localStorage.getItem(STORAGE_KEY_AUTO_SIGNALS);
+    if (savedAuto !== null) {
+      isAutoSignalsEnabled = savedAuto === 'true';
+    }
+    const savedTicks = localStorage.getItem(STORAGE_KEY_TICK_SOUNDS);
+    if (savedTicks !== null) {
+      isTickSoundsEnabled = savedTicks === 'true';
+    }
   } catch (e) {}
+
+  function setAutoSignalsEnabled(enabled) {
+    isAutoSignalsEnabled = !!enabled;
+    try {
+      localStorage.setItem(STORAGE_KEY_AUTO_SIGNALS, isAutoSignalsEnabled ? 'true' : 'false');
+    } catch (e) {}
+    notifySignalListeners(null, null);
+    return isAutoSignalsEnabled;
+  }
+
+  function getAutoSignalsEnabled() {
+    return isAutoSignalsEnabled;
+  }
+
+  function setTickSoundsEnabled(enabled) {
+    isTickSoundsEnabled = !!enabled;
+    try {
+      localStorage.setItem(STORAGE_KEY_TICK_SOUNDS, isTickSoundsEnabled ? 'true' : 'false');
+    } catch (e) {}
+    notifySignalListeners(null, null);
+    return isTickSoundsEnabled;
+  }
+
+  function getTickSoundsEnabled() {
+    return isTickSoundsEnabled;
+  }
 
   function checkIsMarketOpen() {
     const isNode = typeof process !== 'undefined' && process.versions && process.versions.node;
@@ -438,6 +479,8 @@ const AlertEngine = (() => {
    * Check for High-Conviction Technical Setup (> 80% Confidence)
    */
   function checkHighConvictionSetup(symbol, prediction, companyName = '') {
+    // Only dispatch unsolicited >80% setup alerts if user opted into Auto Signal Alerts
+    if (!isAutoSignalsEnabled) return;
     // When market is closed, suppress live setup notifications outside market hours
     if (!checkIsMarketOpen()) return;
     if (!prediction || prediction.confidence < 80) return;
@@ -698,6 +741,7 @@ const AlertEngine = (() => {
    * Trigger automatic movement sound every time price moves up or down
    */
   function triggerMovementSound(symbol, isUp, currentPrice, prevPrice) {
+    if (!isTickSoundsEnabled) return;
     const soundType = isUp ? 'price-up' : 'price-down';
     const audio = getAudioAlertsModule();
     if (audio && typeof audio.play === 'function') {
@@ -855,6 +899,11 @@ const AlertEngine = (() => {
     // State transition detected! (e.g. NONE -> BUY, BUY -> SELL, SELL -> EXIT, HOLD -> BUY)
     watchlistSignalStates.set(sym, statePayload);
     notifySignalListeners(sym, statePayload);
+
+    // Only dispatch unsolicited watchlist signal alerts if user opted into Auto Signal Alerts
+    if (!isAutoSignalsEnabled) {
+      return;
+    }
 
     // Dispatch Trade Signal Notification with explicit Exit targets
     dispatchTradeNotification({
@@ -1439,6 +1488,17 @@ const AlertEngine = (() => {
               <span>Price Down Sound</span>
             </button>
           </div>
+
+          <div class="audio-optin-toggles">
+            <label class="audio-switch-label audio-switch-sub">
+              <input type="checkbox" id="modal-auto-signals-cb" ${isAutoSignalsEnabled ? 'checked' : ''} onchange="AlertEngine.setAutoSignalsEnabled(this.checked)">
+              <span>Auto Watchlist Signal Alerts (BUY / SELL / &gt;80%)</span>
+            </label>
+            <label class="audio-switch-label audio-switch-sub">
+              <input type="checkbox" id="modal-tick-sounds-cb" ${isTickSoundsEnabled ? 'checked' : ''} onchange="AlertEngine.setTickSoundsEnabled(this.checked)">
+              <span>Live Price Tick Chimes (Up / Down)</span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -1668,6 +1728,10 @@ const AlertEngine = (() => {
     resetMovementSoundCooldown,
     setPushEnabled,
     getPushEnabled,
+    setAutoSignalsEnabled,
+    getAutoSignalsEnabled,
+    setTickSoundsEnabled,
+    getTickSoundsEnabled,
     isMarketOpen: checkIsMarketOpen,
     onSignalUpdate: (callback) => {
       if (typeof callback === 'function') {

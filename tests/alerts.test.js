@@ -532,6 +532,54 @@ async function runAlertTests() {
     assert(!history[0].message.includes('Bearish Harami'), 'Message must never confirm BUY with Bearish Harami');
   });
 
+  // 17. Strict Opt-In Guard: No unsolicited alerts or tick sounds when user has not set any alerts
+  await test('No Unsolicited Alerts: Suppresses auto signals & tick sounds when disabled, while armed alerts still fire', () => {
+    AlertEngine.clearHistory();
+    AlertEngine.setAutoSignalsEnabled(false);
+    AlertEngine.setTickSoundsEnabled(false);
+
+    const origPlay = AudioAlerts.play;
+    let soundCalls = 0;
+    AudioAlerts.play = () => { soundCalls++; };
+
+    try {
+      localStorage.setItem('kdelta_watchlist', JSON.stringify(['SBIN.NS']));
+      AlertEngine.syncWatchlist();
+
+      // 1. High conviction & watchlist signal updates should NOT send notifications
+      AlertEngine.checkHighConvictionSetup('SBIN.NS', {
+        signal: 'BUY STOCK',
+        confidence: 92,
+        currentPrice: 800,
+        patterns: [{ name: 'Bullish Hammer', type: 'bullish' }],
+      });
+      AlertEngine.processSignalUpdate('SBIN.NS', {
+        signal: 'BUY STOCK',
+        action: 'STRONG BUY STOCK',
+        confidence: 90,
+        tradeSetup: { entryPrice: 800, currentPrice: 800, target1: 820, stopLoss: 785 },
+      });
+      AlertEngine.processPriceUpdate('SBIN.NS', 805, 800);
+
+      assert.strictEqual(AlertEngine.getHistory().length, 0, 'Must NOT send unsolicited alerts when auto signals are OFF');
+      assert.strictEqual(soundCalls, 0, 'Must NOT play unsolicited tick/signal sounds when disabled');
+
+      // Watchlist UI state is still available for table rendering
+      const uiState = AlertEngine.getWatchlistSignalState('SBIN.NS');
+      assert(uiState && uiState.signal === 'BUY', 'Watchlist state should still update silently for UI table');
+
+      // 2. Explicitly armed custom alert MUST still fire and play sound
+      AlertEngine.addCustomAlert('SBIN.NS', 810, 'above', 'User Armed Target');
+      AlertEngine.evaluateTick({ symbol: 'SBIN.NS', price: 812 });
+      assert.strictEqual(AlertEngine.getHistory().length, 1, 'User-armed custom alert must fire');
+      assert.strictEqual(soundCalls, 1, 'User-armed alert must play sound');
+    } finally {
+      AudioAlerts.play = origPlay;
+      AlertEngine.setAutoSignalsEnabled(true);
+      AlertEngine.setTickSoundsEnabled(true);
+    }
+  });
+
   console.log(`\n----------------------------------------------------`);
   console.log(`Alert Engine Test Results: ${passed} passed, ${failed} failed`);
   console.log(`----------------------------------------------------`);

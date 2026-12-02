@@ -537,6 +537,20 @@
   border: 1px solid rgba(245, 158, 11, 0.35);
 }
 
+.audio-optin-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.audio-switch-label.audio-switch-sub {
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--text-secondary, #94a3b8);
+}
+
 /* Push Notification Card */
 .alerts-push-card {
   background: rgba(255, 255, 255, 0.02);
